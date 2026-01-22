@@ -70,19 +70,45 @@ func hashUrl(url string) uint64 {
 	h.Write([]byte(url))
 	return h.Sum64()
 }
-func getHref(t html.Token) (ok bool, href string) {
-    for _, a := range t.Attr {
-        if a.Key == "href" {
-			if len(a.Val) == 0 || !strings.HasPrefix(a.Val, "http") {
-				ok = false
-	            href = a.Val
-				return ok, href
+func getHref(t html.Token, baseURL string) (ok bool, href string) {
+	for _, a := range t.Attr {
+		if a.Key == "href" {
+			if len(a.Val) == 0 {
+				return false, ""
 			}
-            href = a.Val
-			ok = true
-        }
-    }
-    return ok, href
+			
+			href = a.Val
+			
+			// Skip fragments and javascript
+			if strings.HasPrefix(href, "#") || 
+			   strings.HasPrefix(href, "javascript:") || 
+			   strings.HasPrefix(href, "mailto:") {
+				return false, ""
+			}
+			
+			// Handle relative URLs
+			if strings.HasPrefix(href, "/") {
+				// Absolute path: /catalogue/page-2.html
+				href = baseURL + href
+				return true, href
+			} else if strings.HasPrefix(href, "http://") || strings.HasPrefix(href, "https://") {
+				// Already absolute URL
+				return true, href
+			} else if !strings.Contains(href, ":") {
+				// Relative path: catalogue/book.html
+				if strings.HasSuffix(baseURL, "/") {
+					href = baseURL + href
+				} else {
+					href = baseURL + "/" + href
+				}
+				return true, href
+			}
+			
+			// Skip other protocols
+			return false, href
+		}
+	}
+	return false, ""
 }
 func fetchPage(url string, c chan []byte)  { 
 	res, err := http.Get(url)
@@ -98,14 +124,37 @@ func fetchPage(url string, c chan []byte)  {
 	}
 	c <- body
 }
+func getBaseURL(urlStr string) string {
+	// Extract scheme and host from URL
+	// http://books.toscrape.com/page.html -> http://books.toscrape.com
+	if idx := strings.Index(urlStr, "://"); idx != -1 {
+		rest := urlStr[idx+3:]
+		if idx2 := strings.Index(rest, "/"); idx2 != -1 {
+			return urlStr[:idx+3+idx2]
+		}
+		return urlStr
+	}
+	return urlStr
+}
 func parseHTML(currUrl string, content []byte, q *Queue, crawled *CrawledSet, db *DatabaseConnection) {
+	fmt.Printf("\n=== PARSING: %s ===\n", currUrl)
+	fmt.Printf("Content length: %d bytes\n", len(content))
+	
+	baseURL := getBaseURL(currUrl)
+	fmt.Printf("Base URL: %s\n", baseURL)
+	
 	z := html.NewTokenizer(bytes.NewReader(content))
 	tokenCount := 0
 	pageContentLength := 0
 	body := false
 	webpage := Webpage{Url: currUrl, Title: "", Content: ""}
+	linksFound := 0
+	linksQueued := 0
+	
 	for {
 		if z.Next() == html.ErrorToken || tokenCount > 500 {
+			fmt.Printf("Links found: %d, Links queued: %d\n", linksFound, linksQueued)
+			fmt.Printf("Queue size after parsing: %d\n\n", q.size())
 			if crawled.size() < 1000 {
 				db.insertWebpage(webpage)
 			}
@@ -117,26 +166,37 @@ func parseHTML(currUrl string, content []byte, q *Queue, crawled *CrawledSet, db
 				body = true
 			}
 			if t.Data == "javascript" || t.Data == "script" || t.Data == "style" {
-				// Skip script and style tags
 				z.Next()
 				continue
 			}
 			if t.Data == "title" {
 				z.Next()
-				title := z.Token().Data // data disappears after z.Token() is called
+				title := z.Token().Data
 				webpage.Title = title
 				fmt.Printf("Count: %d | %s -> %s\n", crawled.size(), currUrl, title)
 			}
 			if t.Data == "a" {
-				ok, href := getHref(t)
+				linksFound++
+				ok, href := getHref(t, baseURL)
+				
+				if linksFound <= 5 {  // Show first 5 links for debugging
+					fmt.Printf("  Link %d: %s (valid: %v)\n", linksFound, href, ok)
+				}
+				
 				if !ok {
 					continue
 				}
 				if crawled.contains(href) {
-					// Already crawled
+					if linksFound <= 5 {
+						fmt.Printf("    -> Already crawled, skipping\n")
+					}
 					continue
 				} else {
 					q.enqueue(href)
+					linksQueued++
+					if linksQueued <= 5 {
+						fmt.Printf("    -> QUEUED!\n")
+					}
 				}
 			}
 		}
@@ -193,7 +253,7 @@ func main() {
 	db.connect()
 
 	crawled := CrawledSet{data: make(map[uint64]bool)}
-	seed := "https://wikipedia.com/"
+	seed := "http://books.toscrape.com/"
 	queue := Queue{totalQueued: 0, number: 0, elements: make([]string, 0)}
 
 	ticker := time.NewTicker(1 * time.Minute)
